@@ -1,0 +1,9 @@
+{
+  "name": "pi-calendar-extension",
+  "version": "1.0.0",
+  "dependencies": {
+    "googleapis": "^144.0.0",
+    "dotenv": "^16.4.5",
+    "@sinclair/typebox": "^0.32.15"
+  }
+}

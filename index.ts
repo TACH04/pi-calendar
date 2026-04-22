@@ -263,7 +263,10 @@ export default function (pi: ExtensionAPI) {
 						const calendars = getCalendars();
 						const allEvents: CalendarEvent[] = [];
 						for (const cal of calendars) {
-							const calEvents = await calendarApi.getUpcomingEvents(maxResults, cal.id);
+							// Use listEvents when date filters are provided, otherwise getUpcomingEvents
+							const calEvents = (params.start || params.end)
+								? await calendarApi.listEvents(params.start, params.end, cal.id, maxResults)
+								: await calendarApi.getUpcomingEvents(maxResults, cal.id);
 							allEvents.push(...calEvents.map(e => ({ ...e, calendarId: cal.id, calendarName: cal.name })));
 						}
 						
@@ -273,8 +276,13 @@ export default function (pi: ExtensionAPI) {
 							return aTime.localeCompare(bTime);
 						}).slice(0, maxResults);
 
+						// Include dates in output so the model can reason about timing
+						const upcomingText = sortedEvents.length
+							? sortedEvents.map(e => `${e.start.dateTime || e.start.date} - ${e.summary} [${e.calendarName}]`).join('\n')
+							: "No upcoming events";
+
 						return {
-							content: [{ type: "text", text: `Upcoming events (${sortedEvents.length}): ${sortedEvents.map(e => `${e.summary} [${e.calendarName}]`).join(', ')}` }],
+							content: [{ type: "text", text: `Upcoming events (${sortedEvents.length}):\n${upcomingText}` }],
 							details: { action: "upcoming", events: sortedEvents } as CalendarDetails,
 						};
 					}
@@ -290,9 +298,13 @@ export default function (pi: ExtensionAPI) {
 						};
 				}
 			} catch (error: any) {
+				// Extract a useful message — Google API errors often bury details in error.errors[]
+				const gErrors = error?.errors?.map((e: any) => e.message).join('; ');
+				const detail = gErrors || error.message || String(error);
+				const hint = `(action=${params.action}, start=${params.start ?? 'none'}, end=${params.end ?? 'none'})`;
 				return {
-					content: [{ type: "text", text: `API Error: ${error.message}` }],
-					details: { action: "list", events: [], error: error.message } as CalendarDetails,
+					content: [{ type: "text", text: `Calendar API Error: ${detail} ${hint}` }],
+					details: { action: "list", events: [], error: detail } as CalendarDetails,
 				};
 			}
 		},

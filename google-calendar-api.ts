@@ -13,6 +13,20 @@ dotenv.config({ path: path.join(CONFIG_DIR, '.env') });
 export class GoogleCalendarAPI {
     private calendar: calendar_v3.Calendar | null = null;
 
+    /**
+     * Google Calendar API requires RFC3339 timestamps (e.g. "2026-05-01T00:00:00Z").
+     * Models often pass bare date strings ("2026-05-01") which cause 400 Bad Request.
+     * This normalizes either format to a valid RFC3339 string.
+     */
+    private normalizeDateTime(dt: string, endOfDay = false): string {
+        // Only normalize if it's EXACTLY a YYYY-MM-DD date.
+        // If it's already a datetime (contains T or space) or looks different, leave it alone.
+        if (/^\d{4}-\d{2}-\d{2}$/.test(dt)) {
+            return endOfDay ? `${dt}T23:59:59Z` : `${dt}T00:00:00Z`;
+        }
+        return dt;
+    }
+
     private async getClient() {
         try {
             const tokenContent = await fs.readFile(TOKEN_PATH, 'utf8');
@@ -52,8 +66,8 @@ export class GoogleCalendarAPI {
         const calendar = await this.ensureCalendar();
         const res = await calendar.events.list({
             calendarId: calendarId,
-            timeMin: timeMin || new Date().toISOString(),
-            timeMax: timeMax,
+            timeMin: timeMin ? this.normalizeDateTime(timeMin, false) : new Date().toISOString(),
+            timeMax: timeMax ? this.normalizeDateTime(timeMax, true) : undefined,
             maxResults: maxResults,
             singleEvents: true,
             orderBy: 'startTime',

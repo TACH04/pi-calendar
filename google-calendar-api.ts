@@ -62,6 +62,13 @@ export class GoogleCalendarAPI {
         return this.calendar;
     }
 
+    /**
+     * Lists events on the specified calendar within the time range
+     * @param timeMin Start time (RFC3339 or YYYY-MM-DD)
+     * @param timeMax End time (RFC3339 or YYYY-MM-DD)
+     * @param calendarId Calendar to query (defaults to primary)
+     * @param maxResults Maximum number of events to return
+     */
     async listEvents(timeMin?: string, timeMax?: string, calendarId: string = 'primary', maxResults: number = 250) {
         const calendar = await this.ensureCalendar();
         const res = await calendar.events.list({
@@ -75,6 +82,15 @@ export class GoogleCalendarAPI {
         return res.data.items || [];
     }
 
+    /**
+     * Creates a new event on the specified calendar
+     * @param summary Title of the event
+     * @param start Start time
+     * @param end End time
+     * @param description Optional HTML description
+     * @param calendarId Target calendar
+     * @param timeZone Timezone for start/end
+     */
     async createEvent(summary: string, start: string, end: string, description?: string, calendarId: string = 'primary', timeZone?: string) {
         const calendar = await this.ensureCalendar();
         const localTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -91,6 +107,38 @@ export class GoogleCalendarAPI {
         return res.data;
     }
 
+    /**
+     * Updates an existing event on the specified calendar
+     * @param eventId The Google Calendar event ID
+     * @param calendarId Target calendar
+     * @param updates Partial event data to update (summary, description, start, end)
+     * @param timeZone Timezone if providing start/end updates
+     */
+    async updateEvent(eventId: string, calendarId: string = 'primary', updates: { summary?: string; description?: string; start?: string; end?: string }, timeZone?: string) {
+        const calendar = await this.ensureCalendar();
+        
+        // Use patch to only update the modified fields
+        const resource: any = {};
+        if (updates.summary) resource.summary = updates.summary;
+        if (updates.description) resource.description = updates.description;
+        
+        const localTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (updates.start) resource.start = { dateTime: updates.start, timeZone: timeZone || localTimeZone };
+        if (updates.end) resource.end = { dateTime: updates.end, timeZone: timeZone || localTimeZone };
+
+        const res = await calendar.events.patch({
+            calendarId: calendarId,
+            eventId: eventId,
+            requestBody: resource,
+        });
+        return res.data;
+    }
+
+    /**
+     * Deletes an event
+     * @param eventId The event ID to delete
+     * @param calendarId Target calendar
+     */
     async deleteEvent(eventId: string, calendarId: string = 'primary') {
         const calendar = await this.ensureCalendar();
         await calendar.events.delete({
@@ -100,6 +148,9 @@ export class GoogleCalendarAPI {
         return { success: true, eventId, calendarId };
     }
 
+    /**
+     * Get the next upcoming events
+     */
     async getUpcomingEvents(maxResults: number = 10, calendarId: string = 'primary') {
         const calendar = await this.ensureCalendar();
         const res = await calendar.events.list({

@@ -3,9 +3,9 @@ node_modules/
 
 # OS files
 .DS_Store
+Thumbs.db
 
 # Environment and Secrets
-.env
 config/.env
 config/token.json
 config/credentials.json
@@ -15,6 +15,9 @@ dist/
 build/
 *.log
 nohup.out
+
+# Lock files
+bun.lock
 
 # Logs and Debug Sessions
 *.html

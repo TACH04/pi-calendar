@@ -32,18 +32,18 @@ interface CalendarEvent {
 }
 
 interface CalendarDetails {
-	action: "list" | "create" | "delete" | "upcoming";
+	action: "list" | "create" | "update" | "delete" | "upcoming";
 	events: CalendarEvent[];
 	error?: string;
 }
 
 const CalendarParams = Type.Object({
-	action: StringEnum(["list", "create", "delete", "upcoming"] as const),
-	summary: Type.Optional(Type.String({ description: "Event summary (for create)" })),
-	description: Type.Optional(Type.String({ description: "Event description (for create)" })),
-	start: Type.Optional(Type.String({ description: "Start date/time (for create)" })),
-	end: Type.Optional(Type.String({ description: "End date/time (for create)" })),
-	eventId: Type.Optional(Type.String({ description: "Event ID (for delete)" })),
+	action: StringEnum(["list", "create", "update", "delete", "upcoming"] as const),
+	summary: Type.Optional(Type.String({ description: "Event summary (for create/update)" })),
+	description: Type.Optional(Type.String({ description: "Event description (for create/update)" })),
+	start: Type.Optional(Type.String({ description: "Start date/time (for create/update)" })),
+	end: Type.Optional(Type.String({ description: "End date/time (for create/update)" })),
+	eventId: Type.Optional(Type.String({ description: "Event ID (for delete/update)" })),
 	calendarId: Type.Optional(Type.String({ description: "Calendar ID (defaults to 'primary')" })),
 	timeZone: Type.Optional(Type.String({ description: "Explicit timezone (e.g. 'America/Los_Angeles'). Defaults to system local time." })),
 	maxResults: Type.Optional(Type.Number({ description: "Maximum number of events to return" })),
@@ -190,7 +190,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "calendar",
 		label: "Calendar",
-		description: `Manage Google Calendar events. [CURRENT LOCAL TIME: ${new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long' }).format(new Date())}]. Actions: list, create (summary, description, start, end, timeZone), delete (eventId), upcoming (maxResults)`,
+		description: `Manage Google Calendar events. [CURRENT LOCAL TIME: ${new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long' }).format(new Date())}]. Actions: list, create (summary, description, start, end, timeZone), update (eventId, summary, description, start, end), delete (eventId), upcoming (maxResults)`,
 		parameters: CalendarParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
@@ -257,6 +257,42 @@ export default function (pi: ExtensionAPI) {
 						return {
 							content: [{ type: "text", text: `Created event #${newEvent.id} on [${newEvent.calendarName}]: ${newEvent.summary}` }],
 							details: { action: "create", events: [newEvent] } as CalendarDetails,
+						};
+					}
+					
+					case "update": {
+						if (!params.eventId) {
+							return {
+								content: [{ type: "text", text: "Error: eventId required for update" }],
+								details: { action: "update", events: [], error: "eventId required" } as CalendarDetails,
+							};
+						}
+
+						const calendarId = params.calendarId || 'primary';
+						const calendars = getCalendars();
+						const calendarName = calendars.find(c => c.id === calendarId)?.name || calendarId;
+						
+						const updatedEventData = await calendarApi.updateEvent(
+							params.eventId,
+							calendarId,
+							{
+								summary: params.summary,
+								description: params.description,
+								start: params.start,
+								end: params.end
+							},
+							params.timeZone
+						);
+
+						const updatedEvent = { 
+							...updatedEventData, 
+							calendarId: calendarId,
+							calendarName: calendarName
+						};
+
+						return {
+							content: [{ type: "text", text: `Updated event #${updatedEvent.id} on [${updatedEvent.calendarName}]: ${updatedEvent.summary}` }],
+							details: { action: "update", events: [updatedEvent] } as CalendarDetails,
 						};
 					}
 					
@@ -377,6 +413,18 @@ export default function (pi: ExtensionAPI) {
 							theme.fg("accent", `event #${newEvent.id}`) +
 							" " +
 							theme.fg("muted", newEvent.summary),
+						0,
+						0,
+					);
+				}
+
+				case "update": {
+					const updated = eventList[0];
+					return new Text(
+						theme.fg("success", "✓ Updated ") +
+							theme.fg("accent", `event #${updated.id}`) +
+							" " +
+							theme.fg("muted", updated.summary || ""),
 						0,
 						0,
 					);

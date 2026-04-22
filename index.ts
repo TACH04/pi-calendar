@@ -50,6 +50,27 @@ const CalendarParams = Type.Object({
 });
 
 /**
+ * Formats a date string to include the weekday, month, day, and time for the LLM's context.
+ */
+const formatDate = (dateStr: string | undefined): string => {
+	if (!dateStr) return "Unknown time";
+	try {
+		const d = new Date(dateStr);
+		if (isNaN(d.getTime())) return dateStr;
+		return d.toLocaleDateString('en-US', {
+			weekday: 'short',
+			month: 'short',
+			day: 'numeric',
+			hour: 'numeric',
+			minute: 'numeric',
+			hour12: true
+		});
+	} catch (e) {
+		return dateStr;
+	}
+};
+
+/**
  * UI component for displaying calendar events
  */
 class CalendarListComponent {
@@ -169,7 +190,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "calendar",
 		label: "Calendar",
-		description: `Manage Google Calendar events. [CURRENT LOCAL TIME: ${new Date().toLocaleString()}. TIMEZONE: ${Intl.DateTimeFormat().resolvedOptions().timeZone}]. Actions: list, create (summary, description, start, end, timeZone), delete (eventId), upcoming (maxResults)`,
+		description: `Manage Google Calendar events. [CURRENT LOCAL TIME: ${new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long' }).format(new Date())}]. Actions: list, create (summary, description, start, end, timeZone), delete (eventId), upcoming (maxResults)`,
 		parameters: CalendarParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
@@ -187,7 +208,7 @@ export default function (pi: ExtensionAPI) {
 						}
 						
 						let resultText = allEvents.length
-							? allEvents.map((e) => `[${e.calendarName}] ID: ${e.id}, Summary: ${e.summary}, Start: ${e.start.dateTime || e.start.date}`).join("\n")
+							? allEvents.map((e) => `[${e.calendarName}] ID: ${e.id}, Summary: ${e.summary}, Start: ${formatDate(e.start.dateTime || e.start.date)}`).join("\n")
 							: "No events";
 							
 						// Truncation guard to prevent context window overflow (max ~8000 chars)
@@ -278,7 +299,7 @@ export default function (pi: ExtensionAPI) {
 
 						// Include dates in output so the model can reason about timing
 						const upcomingText = sortedEvents.length
-							? sortedEvents.map(e => `${e.start.dateTime || e.start.date} - ${e.summary} [${e.calendarName}]`).join('\n')
+							? sortedEvents.map(e => `${formatDate(e.start.dateTime || e.start.date)} - ${e.summary} [${e.calendarName}]`).join('\n')
 							: "No upcoming events";
 
 						return {

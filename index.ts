@@ -32,13 +32,13 @@ interface CalendarEvent {
 }
 
 interface CalendarDetails {
-	action: "list" | "create" | "update" | "delete" | "upcoming";
+	action: "list" | "create" | "update" | "delete";
 	events: CalendarEvent[];
 	error?: string;
 }
 
 const CalendarParams = Type.Object({
-	action: StringEnum(["list", "create", "update", "delete", "upcoming"] as const),
+	action: StringEnum(["list", "create", "update", "delete"] as const),
 	summary: Type.Optional(Type.String({ description: "Event summary (for create/update)" })),
 	description: Type.Optional(Type.String({ description: "Event description (for create/update)" })),
 	start: Type.Optional(Type.String({ description: "Start date/time (for create/update)" })),
@@ -119,9 +119,9 @@ class CalendarListComponent {
 				const startTime = event.start.dateTime || event.start.date || "Unknown time";
 				const timeDisplay = th.fg("accent", startTime);
 				const calDisplay = event.calendarName !== 'Primary' ? th.fg("muted", ` [${event.calendarName}]`) : "";
-				
+
 				lines.push(truncateToWidth(`  ${timeDisplay}${calDisplay} ${th.fg("text", summary)}`, width));
-				
+
 				if (event.description) {
 					lines.push(truncateToWidth(`    ${th.fg("dim", event.description)}`, width));
 				}
@@ -160,23 +160,38 @@ export default function (pi: ExtensionAPI) {
 		return [{ name: 'Primary', id: 'primary' }];
 	};
 
+	const fetchAndSortEvents = async (params: { start?: string, end?: string, calendarId?: string, maxResults?: number }) => {
+		const maxResults = params.maxResults || 25;
+		const calendars = params.calendarId
+			? [{ name: params.calendarId, id: params.calendarId }]
+			: getCalendars();
+		const allEvents: CalendarEvent[] = [];
+		for (const cal of calendars) {
+			try {
+				const calEvents = await calendarApi.listEvents(params.start, params.end, cal.id, maxResults);
+				allEvents.push(...calEvents.map(e => ({ ...e, calendarId: cal.id, calendarName: cal.name })));
+			} catch (e) {
+				console.error(`Failed to fetch events for calendar ${cal.name}:`, e);
+				// If we have a single calendar specified and it fails, rethrow. 
+				// Otherwise, allow partial results from other calendars.
+				if (params.calendarId) throw e;
+			}
+		}
+
+		return allEvents.sort((a, b) => {
+			const aTime = a.start.dateTime || a.start.date || "";
+			const bTime = b.start.dateTime || b.start.date || "";
+			return aTime.localeCompare(bTime);
+		});
+	};
+
 	/**
 	 * Reconstruct state from session entries.
 	 * Scans tool results for this tool and applies them in order.
 	 */
 	const reconstructState = async (ctx: ExtensionContext) => {
 		try {
-			const calendars = getCalendars();
-			const allEvents: CalendarEvent[] = [];
-			for (const cal of calendars) {
-				const calEvents = await calendarApi.getUpcomingEvents(50, cal.id);
-				allEvents.push(...calEvents.map(e => ({ ...e, calendarId: cal.id, calendarName: cal.name })));
-			}
-			events = allEvents.sort((a, b) => {
-				const aTime = a.start.dateTime || a.start.date || "";
-				const bTime = b.start.dateTime || b.start.date || "";
-				return aTime.localeCompare(bTime);
-			});
+			events = await fetchAndSortEvents({ maxResults: 50 });
 		} catch (e) {
 			console.error("Failed to reconstruct state:", e);
 		}
@@ -190,41 +205,35 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "calendar",
 		label: "Calendar",
-		description: `Manage Google Calendar events. [CURRENT LOCAL TIME: ${new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long' }).format(new Date())}]. Actions: list, create (summary, description, start, end, timeZone), update (eventId, summary, description, start, end), delete (eventId), upcoming (maxResults)`,
+		description: `Manage Google Calendar events. [CURRENT LOCAL TIME: ${new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long' }).format(new Date())}]. Actions: list (start, end, maxResults, calendarId) [Defaults to start of today], upcoming (maxResults, calendarId), create (summary, description, start, end, timeZone), update (eventId, summary, description, start, end), delete (eventId)`,
 		parameters: CalendarParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 			try {
 				switch (params.action) {
+					case "upcoming":
 					case "list": {
-						const calendars = params.calendarId 
-							? [{ name: params.calendarId, id: params.calendarId }] 
-							: getCalendars();
-						const allEvents: CalendarEvent[] = [];
-						for (const cal of calendars) {
-							// Safety limit of 100 events per calendar to avoid context overflow
-							const calEvents = await calendarApi.listEvents(params.start, params.end, cal.id, 100);
-							allEvents.push(...calEvents.map(e => ({ ...e, calendarId: cal.id, calendarName: cal.name })));
-						}
-						
-						let resultText = allEvents.length
-							? allEvents.map((e) => `[${e.calendarName}] ID: ${e.id}, Summary: ${e.summary}, Start: ${formatDate(e.start.dateTime || e.start.date)}`).join("\n")
+						const maxResults = params.maxResults || 25;
+						const allEvents = await fetchAndSortEvents(params);
+						const limitedEvents = allEvents.slice(0, maxResults);
+
+						let resultText = limitedEvents.length
+							? limitedEvents.map((e) => `[${e.calendarName}] ID: ${e.id}, Summary: ${e.summary}, Start: ${formatDate(e.start.dateTime || e.start.date)}`).join("\n")
 							: "No events";
-							
-						// Truncation guard to prevent context window overflow (max ~8000 chars)
+
 						const MAX_CHARS = 8000;
 						if (resultText.length > MAX_CHARS) {
-							resultText = resultText.substring(0, MAX_CHARS) + `\n... (truncated, ${allEvents.length} total events found)`;
+							resultText = resultText.substring(0, MAX_CHARS) + `\n... (truncated)`;
 						}
 
 						return {
 							content: [
 								{
 									type: "text",
-									text: resultText,
+									text: `Found ${limitedEvents.length} event(s):\n${resultText}`,
 								},
 							],
-							details: { action: "list", events: allEvents } as CalendarDetails,
+							details: { action: params.action as any, events: limitedEvents } as CalendarDetails,
 						};
 					}
 
@@ -235,11 +244,11 @@ export default function (pi: ExtensionAPI) {
 								details: { action: "create", events: [], error: "summary required" } as CalendarDetails,
 							};
 						}
-						
+
 						const calendarId = params.calendarId || 'primary';
 						const calendars = getCalendars();
 						const calendarName = calendars.find(c => c.id === calendarId)?.name || calendarId;
-						
+
 						const newEventData = await calendarApi.createEvent(
 							params.summary,
 							params.start || new Date().toISOString(),
@@ -248,9 +257,9 @@ export default function (pi: ExtensionAPI) {
 							calendarId,
 							params.timeZone
 						);
-						
-						const newEvent = { 
-							...newEventData, 
+
+						const newEvent = {
+							...newEventData,
 							calendarId: calendarId,
 							calendarName: calendarName
 						};
@@ -259,7 +268,7 @@ export default function (pi: ExtensionAPI) {
 							details: { action: "create", events: [newEvent] } as CalendarDetails,
 						};
 					}
-					
+
 					case "update": {
 						if (!params.eventId) {
 							return {
@@ -271,7 +280,7 @@ export default function (pi: ExtensionAPI) {
 						const calendarId = params.calendarId || 'primary';
 						const calendars = getCalendars();
 						const calendarName = calendars.find(c => c.id === calendarId)?.name || calendarId;
-						
+
 						const updatedEventData = await calendarApi.updateEvent(
 							params.eventId,
 							calendarId,
@@ -284,8 +293,8 @@ export default function (pi: ExtensionAPI) {
 							params.timeZone
 						);
 
-						const updatedEvent = { 
-							...updatedEventData, 
+						const updatedEvent = {
+							...updatedEventData,
 							calendarId: calendarId,
 							calendarName: calendarName
 						};
@@ -295,7 +304,7 @@ export default function (pi: ExtensionAPI) {
 							details: { action: "update", events: [updatedEvent] } as CalendarDetails,
 						};
 					}
-					
+
 					case "delete": {
 						if (!params.eventId) {
 							return {
@@ -303,11 +312,11 @@ export default function (pi: ExtensionAPI) {
 								details: { action: "delete", events: [], error: "eventId required" } as CalendarDetails,
 							};
 						}
-						
+
 						const calendarId = params.calendarId || 'primary';
 						const calendars = getCalendars();
 						const calendarName = calendars.find(c => c.id === calendarId)?.name || calendarId;
-						
+
 						await calendarApi.deleteEvent(params.eventId, calendarId);
 						return {
 							content: [{ type: "text", text: `Deleted event ${params.eventId} from [${calendarName}]` }],
@@ -315,34 +324,6 @@ export default function (pi: ExtensionAPI) {
 						};
 					}
 
-					case "upcoming": {
-						const maxResults = params.maxResults || 10;
-						const calendars = getCalendars();
-						const allEvents: CalendarEvent[] = [];
-						for (const cal of calendars) {
-							// Use listEvents when date filters are provided, otherwise getUpcomingEvents
-							const calEvents = (params.start || params.end)
-								? await calendarApi.listEvents(params.start, params.end, cal.id, maxResults)
-								: await calendarApi.getUpcomingEvents(maxResults, cal.id);
-							allEvents.push(...calEvents.map(e => ({ ...e, calendarId: cal.id, calendarName: cal.name })));
-						}
-						
-						const sortedEvents = allEvents.sort((a, b) => {
-							const aTime = a.start.dateTime || a.start.date || "";
-							const bTime = b.start.dateTime || b.start.date || "";
-							return aTime.localeCompare(bTime);
-						}).slice(0, maxResults);
-
-						// Include dates in output so the model can reason about timing
-						const upcomingText = sortedEvents.length
-							? sortedEvents.map(e => `${formatDate(e.start.dateTime || e.start.date)} - ${e.summary} [${e.calendarName}]`).join('\n')
-							: "No upcoming events";
-
-						return {
-							content: [{ type: "text", text: `Upcoming events (${sortedEvents.length}):\n${upcomingText}` }],
-							details: { action: "upcoming", events: sortedEvents } as CalendarDetails,
-						};
-					}
 
 					default:
 						return {
@@ -387,11 +368,13 @@ export default function (pi: ExtensionAPI) {
 			const eventList = details.events;
 
 			switch (details.action) {
+				case "upcoming":
 				case "list": {
 					if (eventList.length === 0) {
 						return new Text(theme.fg("dim", "No events"), 0, 0);
 					}
-					let listText = theme.fg("muted", `${eventList.length} event(s):`);
+					const label = details.action === "upcoming" ? "upcoming events" : "event(s)";
+					let listText = theme.fg("muted", `${eventList.length} ${label}:`);
 					const display = expanded ? eventList : eventList.slice(0, 5);
 					for (const e of display) {
 						const summary = e.summary || "Untitled";
@@ -410,9 +393,9 @@ export default function (pi: ExtensionAPI) {
 					const newEvent = eventList[eventList.length - 1];
 					return new Text(
 						theme.fg("success", "✓ Created ") +
-							theme.fg("accent", `event #${newEvent.id}`) +
-							" " +
-							theme.fg("muted", newEvent.summary),
+						theme.fg("accent", `event #${newEvent.id}`) +
+						" " +
+						theme.fg("muted", newEvent.summary),
 						0,
 						0,
 					);
@@ -422,9 +405,9 @@ export default function (pi: ExtensionAPI) {
 					const updated = eventList[0];
 					return new Text(
 						theme.fg("success", "✓ Updated ") +
-							theme.fg("accent", `event #${updated.id}`) +
-							" " +
-							theme.fg("muted", updated.summary || ""),
+						theme.fg("accent", `event #${updated.id}`) +
+						" " +
+						theme.fg("muted", updated.summary || ""),
 						0,
 						0,
 					);
@@ -435,9 +418,6 @@ export default function (pi: ExtensionAPI) {
 					const msg = text?.type === "text" ? text.text : "";
 					return new Text(theme.fg("success", "✓ ") + theme.fg("muted", msg), 0, 0);
 				}
-
-				case "upcoming":
-					return new Text(theme.fg("success", "✓ ") + theme.fg("muted", `Found ${eventList.length} upcoming events`), 0, 0);
 			}
 		},
 	});
@@ -452,17 +432,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			try {
-				const calendars = getCalendars();
-				const allEvents: CalendarEvent[] = [];
-				for (const cal of calendars) {
-					const calEvents = await calendarApi.getUpcomingEvents(50, cal.id);
-					allEvents.push(...calEvents.map(e => ({ ...e, calendarId: cal.id, calendarName: cal.name })));
-				}
-				events = allEvents.sort((a, b) => {
-					const aTime = a.start.dateTime || a.start.date || "";
-					const bTime = b.start.dateTime || b.start.date || "";
-					return aTime.localeCompare(bTime);
-				});
+				events = await fetchAndSortEvents({ maxResults: 50 });
 			} catch (e: any) {
 				ctx.ui.notify(`Failed to load calendar: ${e.message}`, "error");
 				return;

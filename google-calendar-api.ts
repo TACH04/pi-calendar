@@ -71,9 +71,13 @@ export class GoogleCalendarAPI {
      */
     async listEvents(timeMin?: string, timeMax?: string, calendarId: string = 'primary', maxResults: number = 250) {
         const calendar = await this.ensureCalendar();
+        
+        const startOfToday = new Date();
+        startOfToday.setHours(0, 0, 0, 0);
+
         const res = await calendar.events.list({
             calendarId: calendarId,
-            timeMin: timeMin ? this.normalizeDateTime(timeMin, false) : new Date().toISOString(),
+            timeMin: timeMin ? this.normalizeDateTime(timeMin, false) : startOfToday.toISOString(),
             timeMax: timeMax ? this.normalizeDateTime(timeMax, true) : undefined,
             maxResults: maxResults,
             singleEvents: true,
@@ -148,20 +152,7 @@ export class GoogleCalendarAPI {
         return { success: true, eventId, calendarId };
     }
 
-    /**
-     * Get the next upcoming events
-     */
-    async getUpcomingEvents(maxResults: number = 10, calendarId: string = 'primary') {
-        const calendar = await this.ensureCalendar();
-        const res = await calendar.events.list({
-            calendarId: calendarId,
-            timeMin: new Date().toISOString(),
-            maxResults: maxResults,
-            singleEvents: true,
-            orderBy: 'startTime',
-        });
-        return res.data.items || [];
-    }
+
 }
 
 export const calendarApi = new GoogleCalendarAPI();

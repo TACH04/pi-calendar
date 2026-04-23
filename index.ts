@@ -32,7 +32,7 @@ interface CalendarEvent {
 }
 
 interface CalendarDetails {
-	action: "list" | "create" | "update" | "delete";
+	action: string;
 	events: CalendarEvent[];
 	error?: string;
 }
@@ -205,13 +205,12 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "calendar",
 		label: "Calendar",
-		description: `Manage Google Calendar events. [CURRENT LOCAL TIME: ${new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long' }).format(new Date())}]. Actions: list (start, end, maxResults, calendarId) [Defaults to start of today], upcoming (maxResults, calendarId), create (summary, description, start, end, timeZone), update (eventId, summary, description, start, end), delete (eventId)`,
+		description: `Manage Google Calendar events. [CURRENT LOCAL TIME: ${new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long' }).format(new Date())}]. Actions: list (start, end, maxResults, calendarId) [Defaults to start of today], create (summary, description, start, end, timeZone), update (eventId, summary, description, start, end), delete (eventId)`,
 		parameters: CalendarParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 			try {
 				switch (params.action) {
-					case "upcoming":
 					case "list": {
 						const maxResults = params.maxResults || 25;
 						const allEvents = await fetchAndSortEvents(params);
@@ -391,6 +390,7 @@ export default function (pi: ExtensionAPI) {
 
 				case "create": {
 					const newEvent = eventList[eventList.length - 1];
+					if (!newEvent) return new Text(theme.fg("success", "✓ Created event"), 0, 0);
 					return new Text(
 						theme.fg("success", "✓ Created ") +
 						theme.fg("accent", `event #${newEvent.id}`) +
@@ -403,6 +403,7 @@ export default function (pi: ExtensionAPI) {
 
 				case "update": {
 					const updated = eventList[0];
+					if (!updated) return new Text(theme.fg("success", "✓ Updated event"), 0, 0);
 					return new Text(
 						theme.fg("success", "✓ Updated ") +
 						theme.fg("accent", `event #${updated.id}`) +
@@ -415,8 +416,13 @@ export default function (pi: ExtensionAPI) {
 
 				case "delete": {
 					const text = result.content[0];
-					const msg = text?.type === "text" ? text.text : "";
+					const msg = text?.type === "text" ? text.text : "Deleted event";
 					return new Text(theme.fg("success", "✓ ") + theme.fg("muted", msg), 0, 0);
+				}
+
+				default: {
+					const text = result.content[0];
+					return new Text(text?.type === "text" ? text.text : "", 0, 0);
 				}
 			}
 		},

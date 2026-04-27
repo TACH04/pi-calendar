@@ -1,0 +1,13 @@
+{
+  "places": {
+    "home":   { "label": "Home",        "lat": 0.0, "lng": 0.0 },
+    "campus": { "label": "UCSD Campus", "lat": 0.0, "lng": 0.0 },
+    "gym":    { "label": "Gym",         "lat": 0.0, "lng": 0.0 }
+  },
+  "travel_times": {
+    "home→campus":  { "drive": 12, "bike": 20, "walk": 45 },
+    "home→gym":     { "drive": 8,  "bike": 15 },
+    "campus→gym":   { "drive": 10, "bike": 18 }
+  },
+  "default_mode": "drive"
+}

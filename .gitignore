@@ -6,9 +6,17 @@ node_modules/
 Thumbs.db
 
 # Environment and Secrets
+.env
+.env.*
 config/.env
+config/.env.*
 config/token.json
 config/credentials.json
+config/contacts.json
+config/locations.json
+config/preferences.json
+*.pem
+*.key
 
 # Build and Temp
 dist/

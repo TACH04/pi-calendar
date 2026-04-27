@@ -4,14 +4,22 @@ import { google } from 'googleapis';
 import http from 'http';
 import { exec } from 'child_process';
 
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 const CONFIG_DIR = path.resolve(__dirname, '../config');
 const CREDENTIALS_PATH = path.join(CONFIG_DIR, 'credentials.json');
 const TOKEN_PATH = path.join(CONFIG_DIR, 'token.json');
 
-// If modifying these scopes, delete token.json.
-// https://www.googleapis.com/auth/calendar.events gives permission to read and manage events
-// but not delete the calendar itself or change sharing settings.
-const SCOPES = ['https://www.googleapis.com/auth/calendar.events'];
+// We need broader scopes for the new secretary features:
+// - calendar: to list calendars and check free/busy
+// - calendar.events: to manage events
+const SCOPES = [
+  'https://www.googleapis.com/auth/calendar',
+  'https://www.googleapis.com/auth/calendar.events'
+];
 
 function openBrowser(url: string) {
   const platform = process.platform;

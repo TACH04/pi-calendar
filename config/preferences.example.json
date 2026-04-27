@@ -1,0 +1,22 @@
+{
+  "buffer_minutes": 15,
+  "no_meetings_before": "09:00",
+  "no_meetings_after": "20:00",
+  "protected_blocks": [
+    { "label": "Lunch", "start": "12:00", "end": "13:00", "days": ["Mon","Tue","Wed","Thu","Fri"] }
+  ],
+  "default_meeting_duration_minutes": 60,
+  "default_calendar": "primary",
+  "calendar_aliases": {
+    "primary": "Personal",
+    "abc@group.calendar.google.com": "School",
+    "xyz@group.calendar.google.com": "Work"
+  },
+  "calendar_routing": {
+    "keywords": {
+      "study|class|homework|exam|lecture": "School",
+      "gym|workout|lift|run": "Personal",
+      "dinner|drinks|hangout|party": "Friends"
+    }
+  }
+}

@@ -1,452 +1,496 @@
 /**
- * Google Calendar Extension
+ * Google Calendar Secretary Extension
  * 
- * This extension provides integration with Google Calendar for scheduling and viewing events.
- * It allows the agent to check upcoming events, create new events, and manage the calendar.
+ * Provides an intelligent, proactive calendar interface with conflict detection,
+ * context awareness, and natural language understanding.
  */
 
-import { StringEnum } from "@mariozechner/pi-ai";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@mariozechner/pi-coding-agent";
 import { matchesKey, Text, truncateToWidth } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
-import { calendarApi } from "./google-calendar-api";
+import { calendarApi, resolveTravelTime } from "./google-calendar-api";
+import { resolveDateTime, formatToolError, findAvailableSlots } from "./harness-utils";
+import fs from 'fs/promises';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
-interface CalendarEvent {
-	id: string;
-	summary: string;
-	description?: string;
-	calendarId: string;
-	calendarName: string;
-	start: {
-		date?: string;
-		dateTime?: string;
-		timeZone?: string;
-	};
-	end: {
-		date?: string;
-		dateTime?: string;
-		timeZone?: string;
-	};
-	created?: string;
-	updated?: string;
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const CONFIG_DIR = path.join(__dirname, 'config');
+
+async function safeReadFile(filename: string, defaultContent: string = '{}'): Promise<any> {
+    try {
+        const content = await fs.readFile(path.join(CONFIG_DIR, filename), 'utf8');
+        return JSON.parse(content);
+    } catch {
+        return JSON.parse(defaultContent);
+    }
 }
 
-interface CalendarDetails {
-	action: string;
-	events: CalendarEvent[];
-	error?: string;
-}
+// Schemas
+const CalendarInfoParams = Type.Object({});
 
-const CalendarParams = Type.Object({
-	action: StringEnum(["list", "create", "update", "delete"] as const),
-	summary: Type.Optional(Type.String({ description: "Event summary (for create/update)" })),
-	description: Type.Optional(Type.String({ description: "Event description (for create/update)" })),
-	start: Type.Optional(Type.String({ description: "Start date/time (for create/update)" })),
-	end: Type.Optional(Type.String({ description: "End date/time (for create/update)" })),
-	eventId: Type.Optional(Type.String({ description: "Event ID (for delete/update)" })),
-	calendarId: Type.Optional(Type.String({ description: "Calendar ID (defaults to 'primary')" })),
-	timeZone: Type.Optional(Type.String({ description: "Explicit timezone (e.g. 'America/Los_Angeles'). Defaults to system local time." })),
-	maxResults: Type.Optional(Type.Number({ description: "Maximum number of events to return" })),
+const CalendarListParams = Type.Object({
+    start: Type.Optional(Type.String({ description: "Start date/time. Accepts ISO8601 OR natural language." })),
+    end: Type.Optional(Type.String({ description: "End date/time. Accepts ISO8601 OR natural language." })),
+    calendarId: Type.Optional(Type.String({ description: "Specific calendar to query. Defaults to all configured." })),
+    query: Type.Optional(Type.String({ description: "Free-text search across events." })),
+    maxResults: Type.Optional(Type.Number({ description: "Max events to return. Default 20." })),
+    includeDetails: Type.Optional(Type.Boolean({ description: "If true, include descriptions and attendees." }))
 });
 
-/**
- * Formats a date string to include the weekday, month, day, and time for the LLM's context.
- */
-const formatDate = (dateStr: string | undefined): string => {
-	if (!dateStr) return "Unknown time";
-	try {
-		const d = new Date(dateStr);
-		if (isNaN(d.getTime())) return dateStr;
-		return d.toLocaleDateString('en-US', {
-			weekday: 'short',
-			month: 'short',
-			day: 'numeric',
-			hour: 'numeric',
-			minute: 'numeric',
-			hour12: true
-		});
-	} catch (e) {
-		return dateStr;
-	}
-};
+const CalendarAvailabilityParams = Type.Object({
+    start: Type.String({ description: "Window start. Accepts ISO8601 OR natural language." }),
+    end: Type.String({ description: "Window end. Accepts ISO8601 OR natural language." }),
+    calendarIds: Type.Optional(Type.Array(Type.String(), { description: "Calendars to check. Defaults to primary/aliases." })),
+    findSlots: Type.Optional(Type.Object({
+        durationMinutes: Type.Number({ description: "Required slot length in minutes." }),
+        count: Type.Optional(Type.Number({ description: "Number of options to return. Default 3." }))
+    }))
+});
 
-/**
- * UI component for displaying calendar events
- */
-class CalendarListComponent {
-	private events: CalendarEvent[];
-	private theme: Theme;
-	private onClose: () => void;
-	private cachedWidth?: number;
-	private cachedLines?: string[];
+const CalendarCreateParams = Type.Object({
+    summary: Type.String({ description: "Event title." }),
+    start: Type.String({ description: "Start time. Accepts ISO8601 OR natural language." }),
+    end: Type.String({ description: "End time. Accepts ISO8601 OR natural language." }),
+    calendarId: Type.Optional(Type.String({ description: "Calendar to create on. Use calendar_routing keywords to infer." })),
+    location: Type.Optional(Type.String({ description: "Location name or address." })),
+    description: Type.Optional(Type.String({ description: "Event notes." })),
+    attendees: Type.Optional(Type.Array(Type.String(), { description: "Emails or names (resolved via contacts.json)." })),
+    recurrence: Type.Optional(Type.Object({
+        frequency: Type.Union([Type.Literal("daily"), Type.Literal("weekly"), Type.Literal("monthly")]),
+        interval: Type.Optional(Type.Number()),
+        daysOfWeek: Type.Optional(Type.Array(Type.Union([Type.Literal("MO"), Type.Literal("TU"), Type.Literal("WE"), Type.Literal("TH"), Type.Literal("FR"), Type.Literal("SA"), Type.Literal("SU")]))),
+        until: Type.Optional(Type.String()),
+        count: Type.Optional(Type.Number())
+    })),
+    colorId: Type.Optional(Type.String({ description: "1-11 Google Calendar color ID." }))
+});
 
-	constructor(events: CalendarEvent[], theme: Theme, onClose: () => void) {
-		this.events = events;
-		this.theme = theme;
-		this.onClose = onClose;
-	}
+const CalendarUpdateParams = Type.Object({
+    eventId: Type.String({ description: "Event ID to update." }),
+    calendarId: Type.Optional(Type.String({ description: "Required if not primary." })),
+    summary: Type.Optional(Type.String()),
+    start: Type.Optional(Type.String({ description: "Start time. Accepts ISO8601 OR natural language." })),
+    end: Type.Optional(Type.String({ description: "End time. Accepts ISO8601 OR natural language." })),
+    location: Type.Optional(Type.String()),
+    description: Type.Optional(Type.String()),
+    attendees: Type.Optional(Type.Array(Type.String())),
+    recurrence: Type.Optional(Type.Object({
+        frequency: Type.Union([Type.Literal("daily"), Type.Literal("weekly"), Type.Literal("monthly")]),
+        interval: Type.Optional(Type.Number()),
+        daysOfWeek: Type.Optional(Type.Array(Type.Union([Type.Literal("MO"), Type.Literal("TU"), Type.Literal("WE"), Type.Literal("TH"), Type.Literal("FR"), Type.Literal("SA"), Type.Literal("SU")]))),
+        until: Type.Optional(Type.String()),
+        count: Type.Optional(Type.Number())
+    })),
+    recurrenceScope: Type.Optional(Type.Union([Type.Literal("this"), Type.Literal("thisAndFollowing"), Type.Literal("all")]))
+});
 
-	handleInput(data: string): void {
-		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
-			this.onClose();
-		}
-	}
+const CalendarDeleteParams = Type.Object({
+    eventId: Type.String({ description: "Event ID to delete." }),
+    calendarId: Type.Optional(Type.String()),
+    notifyAttendees: Type.Optional(Type.Boolean({ description: "Send cancellation emails." })),
+    recurrenceScope: Type.Optional(Type.Union([Type.Literal("this"), Type.Literal("all")]))
+});
 
-	render(width: number): string[] {
-		if (this.cachedLines && this.cachedWidth === width) {
-			return this.cachedLines;
-		}
+// Secretary Handbook Prompt
+const SECRETARY_HANDBOOK = `SECRETARY PROTOCOL:
+• On session start: call calendar_info, then calendar_list for today + tomorrow. Report: event count, any conflicts, tight travel windows, or protected blocks at risk. Be concise (one paragraph max).
+• Before ANY create: call calendar_availability with findSlots. Never assume a slot is free.
+• Conflict response: "You have a conflict at [time]. I found 3 open slots: [A], [B], [C]. Which works?" — never just fail silently.
+• Missing info: if summary, start, or end are missing, ASK before calling. Do not invent details.
+• Calendar routing: use preferences.calendar_routing keywords to infer which calendar.
+• Travel awareness: if consecutive events have known locations, calculate travel time. Warn if buffer < travel_time + preferences.buffer_minutes.
+• Recurring events: always confirm scope before modifying or deleting a series.
+• Token discipline: never request more than 20 events at once. Use narrow date ranges. Prefer compact list format.
+• Tone: concise, organized, proactive. Surface problems before the user asks.`;
 
-		const lines: string[] = [];
-		const th = this.theme;
-
-		lines.push("");
-		const title = th.fg("accent", " Calendar ");
-		const headerLine =
-			th.fg("borderMuted", "─".repeat(3)) + title + th.fg("borderMuted", "─".repeat(Math.max(0, width - 11)));
-		lines.push(truncateToWidth(headerLine, width));
-		lines.push("");
-
-		if (this.events.length === 0) {
-			lines.push(truncateToWidth(`  ${th.fg("dim", "No events found. Try scheduling something!")}`, width));
-		} else {
-			const total = this.events.length;
-			lines.push(truncateToWidth(`  ${th.fg("muted", `${total} events`)}`, width));
-			lines.push("");
-
-			for (const event of this.events) {
-				const summary = event.summary || "Untitled Event";
-				const startTime = event.start.dateTime || event.start.date || "Unknown time";
-				const timeDisplay = th.fg("accent", startTime);
-				const calDisplay = event.calendarName !== 'Primary' ? th.fg("muted", ` [${event.calendarName}]`) : "";
-
-				lines.push(truncateToWidth(`  ${timeDisplay}${calDisplay} ${th.fg("text", summary)}`, width));
-
-				if (event.description) {
-					lines.push(truncateToWidth(`    ${th.fg("dim", event.description)}`, width));
-				}
-				lines.push("");
-			}
-		}
-
-		lines.push("");
-		lines.push(truncateToWidth(`  ${th.fg("dim", "Press Escape to close")}`, width));
-		lines.push("");
-
-		this.cachedWidth = width;
-		this.cachedLines = lines;
-		return lines;
-	}
-
-	invalidate(): void {
-		this.cachedWidth = undefined;
-		this.cachedLines = undefined;
-	}
+// Helper formatting functions
+function formatDateForLLM(dateStr: string | null | undefined): string {
+    if (!dateStr) return "Unknown time";
+    try {
+        const d = new Date(dateStr);
+        if (isNaN(d.getTime())) return dateStr;
+        return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric', hour12: true });
+    } catch {
+        return dateStr;
+    }
 }
 
 export default function (pi: ExtensionAPI) {
-	// In-memory state (reconstructed from session on load)
-	let events: CalendarEvent[] = [];
-	let nextId = 1;
+    let sessionBootstrapped = false;
 
-	const getCalendars = () => {
-		const envIds = process.env.CALENDAR_IDS;
-		if (envIds) {
-			return envIds.split(',').map(item => {
-				const [name, id] = item.trim().split(':');
-				return id ? { name: name.trim(), id: id.trim() } : { name: name.trim() === 'primary' ? 'Primary' : name.trim(), id: name.trim() };
-			});
-		}
-		return [{ name: 'Primary', id: 'primary' }];
-	};
+    // Helper to get calendar mapping from API + Preferences
+    async function getCalendarMapping() {
+        const prefs = await safeReadFile('preferences.json');
+        const apiCals = await calendarApi.listCalendars();
+        const mapping: Record<string, string> = {};
+        
+        for (const cal of apiCals) {
+            if (cal.id) {
+                // Try to find an alias, fallback to api summary
+                let name = cal.summary || cal.id;
+                if (prefs.calendar_aliases && prefs.calendar_aliases[cal.id]) {
+                    name = prefs.calendar_aliases[cal.id];
+                }
+                // Also check if they mapped 'primary' and this is primary
+                if (cal.primary && prefs.calendar_aliases && prefs.calendar_aliases['primary']) {
+                    name = prefs.calendar_aliases['primary'];
+                }
+                mapping[cal.id] = name;
+            }
+        }
+        return mapping;
+    }
 
-	const fetchAndSortEvents = async (params: { start?: string, end?: string, calendarId?: string, maxResults?: number }) => {
-		const maxResults = params.maxResults || 25;
-		const calendars = params.calendarId
-			? [{ name: params.calendarId, id: params.calendarId }]
-			: getCalendars();
-		const allEvents: CalendarEvent[] = [];
-		for (const cal of calendars) {
-			try {
-				const calEvents = await calendarApi.listEvents(params.start, params.end, cal.id, maxResults);
-				allEvents.push(...calEvents.map(e => ({ ...e, calendarId: cal.id, calendarName: cal.name })));
-			} catch (e) {
-				console.error(`Failed to fetch events for calendar ${cal.name}:`, e);
-				// If we have a single calendar specified and it fails, rethrow. 
-				// Otherwise, allow partial results from other calendars.
-				if (params.calendarId) throw e;
-			}
-		}
+    let secretaryContext = "";
 
-		return allEvents.sort((a, b) => {
-			const aTime = a.start.dateTime || a.start.date || "";
-			const bTime = b.start.dateTime || b.start.date || "";
-			return aTime.localeCompare(bTime);
-		});
-	};
+    async function loadSecretaryContext() {
+        const prefs = await safeReadFile('preferences.json');
+        const contacts = await safeReadFile('contacts.json');
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        
+        const now = new Date();
+        secretaryContext = [
+            `[CALENDAR CONTEXT - auto-loaded]`,
+            `Timezone: ${tz}`,
+            `Current time: ${now.toLocaleString('en-US', { timeZone: tz, dateStyle: 'full', timeStyle: 'long' })}`,
+            `Contacts: ${Object.entries(contacts).map(([k,v]: any) => `${k} -> ${v.email}`).join(', ')}`,
+            `Default duration: ${prefs.default_meeting_duration_minutes || 60}min`,
+            `Buffer: ${prefs.buffer_minutes || 15}min`,
+        ].join('\n');
+    }
 
-	/**
-	 * Reconstruct state from session entries.
-	 * Scans tool results for this tool and applies them in order.
-	 */
-	const reconstructState = async (ctx: ExtensionContext) => {
-		try {
-			events = await fetchAndSortEvents({ maxResults: 50 });
-		} catch (e) {
-			console.error("Failed to reconstruct state:", e);
-		}
-	};
+    pi.on("session_start", async (_event, ctx) => {
+        await loadSecretaryContext();
+        sessionBootstrapped = true;
+    });
 
-	// Reconstruct state on session events
-	pi.on("session_start", async (_event, ctx) => reconstructState(ctx));
-	pi.on("session_tree", async (_event, ctx) => reconstructState(ctx));
+    pi.on("before_agent_start", async () => {
+        if (!secretaryContext) await loadSecretaryContext();
+        return { systemPrompt: secretaryContext };
+    });
 
-	// Register the calendar tool for the LLM
-	pi.registerTool({
-		name: "calendar",
-		label: "Calendar",
-		description: `Manage Google Calendar events. [CURRENT LOCAL TIME: ${new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long' }).format(new Date())}]. Actions: list (start, end, maxResults, calendarId) [Defaults to start of today], create (summary, description, start, end, timeZone), update (eventId, summary, description, start, end), delete (eventId)`,
-		parameters: CalendarParams,
+    // 1. Info Tool
+    pi.registerTool({
+        name: "calendar_info",
+        label: "Calendar Info",
+        description: `Call this FIRST in any calendar session to load your secretary context: calendars, contacts, locations, and scheduling preferences. Required before any scheduling action.\n\n${SECRETARY_HANDBOOK}`,
+        parameters: CalendarInfoParams,
+        async execute(_id, _params, _sig, _onUpdate, _ctx) {
+            try {
+                const prefs = await safeReadFile('preferences.json');
+                const contacts = await safeReadFile('contacts.json');
+                const locations = await safeReadFile('locations.json');
+                const mapping = await getCalendarMapping();
 
-		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
-			try {
-				switch (params.action) {
-					case "list": {
-						const maxResults = params.maxResults || 25;
-						const allEvents = await fetchAndSortEvents(params);
-						const limitedEvents = allEvents.slice(0, maxResults);
+                let res = `CALENDARS:\n`;
+                for (const [id, name] of Object.entries(mapping)) {
+                    res += `- ${name} (${id})\n`;
+                }
+                
+                res += `\nCONTACTS:\n`;
+                for (const [name, data] of Object.entries(contacts)) {
+                    const d = data as any;
+                    res += `- ${name} -> ${d.email} (${d.notes || 'No notes'})\n`;
+                }
 
-						let resultText = limitedEvents.length
-							? limitedEvents.map((e) => `[${e.calendarName}] ID: ${e.id}, Summary: ${e.summary}, Start: ${formatDate(e.start.dateTime || e.start.date)}`).join("\n")
-							: "No events";
+                res += `\nLOCATIONS & PREFS:\n`;
+                res += `Buffer: ${prefs.buffer_minutes || 15}min | No meetings: ${prefs.no_meetings_before || '09:00'} - ${prefs.no_meetings_after || '17:00'}\n`;
+                res += `CURRENT TIME: ${new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long' }).format(new Date())}`;
 
-						const MAX_CHARS = 8000;
-						if (resultText.length > MAX_CHARS) {
-							resultText = resultText.substring(0, MAX_CHARS) + `\n... (truncated)`;
-						}
+                return {
+                    content: [{ type: "text", text: res }],
+                    details: { action: "info", data: res }
+                };
+            } catch (e: any) {
+                return { 
+                    content: [{ type: "text", text: `Error: ${e.message}`}],
+                    details: { action: "info_error", error: e.message }
+                };
+            }
+        },
+        renderCall: (args, th) => new Text(th.fg("toolTitle", th.bold("calendar_info")), 0, 0),
+        renderResult: (res, _, th) => new Text(th.fg("success", "✓ Loaded Secretary Context"), 0, 0)
+    });
 
-						return {
-							content: [
-								{
-									type: "text",
-									text: `Found ${limitedEvents.length} event(s):\n${resultText}`,
-								},
-							],
-							details: { action: params.action as any, events: limitedEvents } as CalendarDetails,
-						};
-					}
+    // 2. List Tool
+    pi.registerTool({
+        name: "calendar_list",
+        label: "Calendar List",
+        description: `List or search calendar events. Defaults to the next 7 days across all calendars. Use query for full-text search. ALWAYS use compact date ranges.`,
+        parameters: CalendarListParams,
+        async execute(_id, params, _sig, _onUpdate, _ctx) {
+            try {
+                if (params.start) params.start = resolveDateTime(params.start);
+                if (params.end) params.end = resolveDateTime(params.end);
+                
+                const max = params.maxResults || 20;
+                let calsToQuery: string[] = [];
+                const mapping = await getCalendarMapping();
 
-					case "create": {
-						if (!params.summary) {
-							return {
-								content: [{ type: "text", text: "Error: summary required for create" }],
-								details: { action: "create", events: [], error: "summary required" } as CalendarDetails,
-							};
-						}
+                if (params.calendarId) {
+                    calsToQuery = [params.calendarId];
+                } else {
+                    calsToQuery = Object.keys(mapping);
+                }
 
-						const calendarId = params.calendarId || 'primary';
-						const calendars = getCalendars();
-						const calendarName = calendars.find(c => c.id === calendarId)?.name || calendarId;
+                const allEvents: any[] = [];
+                for (const calId of calsToQuery) {
+                    try {
+                        const events = await calendarApi.listEvents(params.start, params.end, calId, max, params.query);
+                        events.forEach(e => allEvents.push({ ...e, _calendarName: mapping[calId] || calId, _calendarId: calId }));
+                    } catch (e) {
+                        console.warn(`Failed fetching ${calId}`);
+                    }
+                }
 
-						const newEventData = await calendarApi.createEvent(
-							params.summary,
-							params.start || new Date().toISOString(),
-							params.end || new Date(Date.now() + 3600000).toISOString(),
-							params.description,
-							calendarId,
-							params.timeZone
-						);
+                allEvents.sort((a, b) => {
+                    const at = a.start?.dateTime || a.start?.date || "";
+                    const bt = b.start?.dateTime || b.start?.date || "";
+                    return at.localeCompare(bt);
+                });
 
-						const newEvent = {
-							...newEventData,
-							calendarId: calendarId,
-							calendarName: calendarName
-						};
-						return {
-							content: [{ type: "text", text: `Created event #${newEvent.id} on [${newEvent.calendarName}]: ${newEvent.summary}` }],
-							details: { action: "create", events: [newEvent] } as CalendarDetails,
-						};
-					}
+                const limited = allEvents.slice(0, max);
+                if (limited.length === 0) {
+                    return { 
+                        content: [{ type: "text", text: "No events found." }],
+                        details: { action: "list", count: 0, events: [] }
+                    };
+                }
 
-					case "update": {
-						if (!params.eventId) {
-							return {
-								content: [{ type: "text", text: "Error: eventId required for update" }],
-								details: { action: "update", events: [], error: "eventId required" } as CalendarDetails,
-							};
-						}
+                let text = limited.map(e => {
+                    let s = `[${e._calendarName}] ${formatDateForLLM(e.start?.dateTime || e.start?.date)} | ${e.summary || 'Untitled'} | id:${e.id}`;
+                    if (e.location) s += ` | Loc: ${e.location}`;
+                    if (params.includeDetails && e.description) s += `\n  Desc: ${e.description}`;
+                    return s;
+                }).join("\n");
 
-						const calendarId = params.calendarId || 'primary';
-						const calendars = getCalendars();
-						const calendarName = calendars.find(c => c.id === calendarId)?.name || calendarId;
+                if (allEvents.length > max) text += `\n...and ${allEvents.length - max} more. Use query or narrower dates.`;
 
-						const updatedEventData = await calendarApi.updateEvent(
-							params.eventId,
-							calendarId,
-							{
-								summary: params.summary,
-								description: params.description,
-								start: params.start,
-								end: params.end
-							},
-							params.timeZone
-						);
+                return {
+                    content: [{ type: "text", text: text }],
+                    details: { action: "list", count: limited.length, events: limited }
+                };
+            } catch (e: any) {
+                return { 
+                    content: [{ type: "text", text: formatToolError(e, "calendar_list") }],
+                    details: { action: "list_error", error: e.message }
+                };
+            }
+        },
+        renderCall: (args, th) => new Text(th.fg("toolTitle", th.bold("calendar_list ")), 0, 0),
+        renderResult: (res, _, th) => {
+            const d = res.details as any;
+            if (!d) return new Text("No events.", 0, 0);
+            return new Text(th.fg("muted", `Found ${d.count} event(s)`), 0, 0);
+        }
+    });
 
-						const updatedEvent = {
-							...updatedEventData,
-							calendarId: calendarId,
-							calendarName: calendarName
-						};
+    // 3. Availability Tool
+    pi.registerTool({
+        name: "calendar_availability",
+        label: "Calendar Availability",
+        description: `Check availability and find open scheduling slots. ALWAYS call this before calendar_create. Use findSlots to get ready-to-use time options.`,
+        parameters: CalendarAvailabilityParams,
+        async execute(_id, params, _sig, _onUpdate, _ctx) {
+            try {
+                if (!params.start || !params.end) {
+                    throw new Error("Both start and end window must be specified for availability checks.");
+                }
+                params.start = resolveDateTime(params.start);
+                params.end = resolveDateTime(params.end);
 
-						return {
-							content: [{ type: "text", text: `Updated event #${updatedEvent.id} on [${updatedEvent.calendarName}]: ${updatedEvent.summary}` }],
-							details: { action: "update", events: [updatedEvent] } as CalendarDetails,
-						};
-					}
+                const mapping = await getCalendarMapping();
+                const ids = params.calendarIds || Object.keys(mapping);
+                const fb = await calendarApi.getFreeBusy(params.start, params.end, ids);
 
-					case "delete": {
-						if (!params.eventId) {
-							return {
-								content: [{ type: "text", text: "Error: eventId required for delete" }],
-								details: { action: "delete", events: [], error: "eventId required" } as CalendarDetails,
-							};
-						}
+                let text = `BUSY BLOCKS:\n`;
+                const busyBlocks: any[] = [];
+                for (const [calId, data] of Object.entries(fb)) {
+                    const d = data as any;
+                    if (d.busy && d.busy.length > 0) {
+                        d.busy.forEach((b: any) => busyBlocks.push({ ...b, calId }));
+                    }
+                }
+                
+                busyBlocks.sort((a, b) => a.start.localeCompare(b.start));
+                if (busyBlocks.length === 0) {
+                    text += "No busy blocks found in this window.\n";
+                } else {
+                    busyBlocks.forEach(b => {
+                        const calName = mapping[b.calId] || b.calId;
+                        text += `- ${formatDateForLLM(b.start)} to ${formatDateForLLM(b.end)} [${calName}]\n`;
+                    });
+                }
 
-						const calendarId = params.calendarId || 'primary';
-						const calendars = getCalendars();
-						const calendarName = calendars.find(c => c.id === calendarId)?.name || calendarId;
+                if (params.findSlots) {
+                    const prefs = await safeReadFile('preferences.json');
+                    const slots = findAvailableSlots(
+                        params.start,
+                        params.end,
+                        busyBlocks,
+                        params.findSlots.durationMinutes || 60,
+                        params.findSlots.count || 3,
+                        prefs.buffer_minutes || 15,
+                        prefs.no_meetings_before || '09:00',
+                        prefs.no_meetings_after || '17:00'
+                    );
+                    if (slots.length > 0) {
+                        text += `\nAVAILABLE SLOTS (${params.findSlots.durationMinutes || 60}m):\n`;
+                        slots.forEach((s, i) => {
+                            text += `[Option ${String.fromCharCode(65 + i)}] ${formatDateForLLM(s.start)} - ${formatDateForLLM(s.end)}\n`;
+                        });
+                    } else {
+                        text += `\nCould not find any available ${params.findSlots.durationMinutes || 60}m slots in this window respecting business hours and buffer.\n`;
+                    }
+                }
 
-						await calendarApi.deleteEvent(params.eventId, calendarId);
-						return {
-							content: [{ type: "text", text: `Deleted event ${params.eventId} from [${calendarName}]` }],
-							details: { action: "delete", events: [] } as CalendarDetails,
-						};
-					}
+                return {
+                    content: [{ type: "text", text }],
+                    details: { action: "availability" }
+                };
+            } catch (e: any) {
+                return { 
+                    content: [{ type: "text", text: formatToolError(e, "calendar_availability") }],
+                    details: { action: "availability_error", error: e.message }
+                };
+            }
+        },
+        renderCall: (args, th) => new Text(th.fg("toolTitle", th.bold("calendar_availability ")), 0, 0),
+        renderResult: (res, _, th) => new Text(th.fg("success", "✓ Checked Availability"), 0, 0)
+    });
 
+    // 4. Create Tool
+    pi.registerTool({
+        name: "calendar_create",
+        label: "Calendar Create",
+        description: `Create a new event. ALWAYS call calendar_availability first. Resolve attendee names to emails via info. Warn if travel buffer is insufficient.`,
+        parameters: CalendarCreateParams,
+        async execute(_id, params, _sig, _onUpdate, _ctx) {
+            try {
+                if (!params.summary || !params.start || !params.end) {
+                    throw new Error("Missing required fields: summary, start, and end are all required for calendar_create.");
+                }
+                params.start = resolveDateTime(params.start);
+                params.end = resolveDateTime(params.end);
 
-					default:
-						return {
-							content: [{ type: "text", text: `Unknown action: ${params.action}` }],
-							details: {
-								action: "list",
-								events: [],
-								error: `unknown action: ${params.action}`,
-							} as CalendarDetails,
-						};
-				}
-			} catch (error: any) {
-				// Extract a useful message — Google API errors often bury details in error.errors[]
-				const gErrors = error?.errors?.map((e: any) => e.message).join('; ');
-				const detail = gErrors || error.message || String(error);
-				const hint = `(action=${params.action}, start=${params.start ?? 'none'}, end=${params.end ?? 'none'})`;
-				return {
-					content: [{ type: "text", text: `Calendar API Error: ${detail} ${hint}` }],
-					details: { action: "list", events: [], error: detail } as CalendarDetails,
-				};
-			}
-		},
+                // Convert simple recurrence object to RRULE array
+                let rruleArray: string[] | undefined;
+                if (params.recurrence) {
+                    const rec = params.recurrence as any;
+                    let rrule = `RRULE:FREQ=${rec.frequency.toUpperCase()}`;
+                    if (rec.interval) rrule += `;INTERVAL=${rec.interval}`;
+                    if (rec.daysOfWeek && Array.isArray(rec.daysOfWeek) && rec.daysOfWeek.length > 0) {
+                        rrule += `;BYDAY=${rec.daysOfWeek.join(',')}`;
+                    }
+                    if (rec.count) rrule += `;COUNT=${rec.count}`;
+                    rruleArray = [rrule];
+                }
 
-		renderCall(args, theme, _context) {
-			let text = theme.fg("toolTitle", theme.bold("calendar ")) + theme.fg("muted", args.action);
-			if (args.summary) text += ` ${theme.fg("dim", `"${args.summary}"`)}`;
-			if (args.eventId) text += ` ${theme.fg("accent", `#${args.eventId}`)}`;
-			return new Text(text, 0, 0);
-		},
+                const res = await calendarApi.createEvent(params.summary, params.start, params.end, {
+                    description: params.description,
+                    location: params.location,
+                    calendarId: params.calendarId,
+                    attendees: params.attendees,
+                    recurrence: rruleArray
+                });
 
-		renderResult(result, { expanded }, theme, _context) {
-			const details = result.details as CalendarDetails | undefined;
-			if (!details) {
-				const text = result.content[0];
-				return new Text(text?.type === "text" ? text.text : "", 0, 0);
-			}
+                let text = `✓ Created event: ${res.summary} (ID: ${res.id})\nWhen: ${formatDateForLLM(res.start?.dateTime)}`;
+                
+                return {
+                    content: [{ type: "text", text }],
+                    details: { action: "create", event: res }
+                };
+            } catch (e: any) {
+                return { 
+                    content: [{ type: "text", text: formatToolError(e, "calendar_create") }],
+                    details: { action: "create_error", error: e.message }
+                };
+            }
+        },
+        renderCall: (args, th) => new Text(th.fg("toolTitle", th.bold("calendar_create ")) + th.fg("muted", args.summary || "Untitled"), 0, 0),
+        renderResult: (res, _, th) => new Text(th.fg("success", "✓ Created Event"), 0, 0)
+    });
 
-			if (details.error) {
-				return new Text(theme.fg("error", `Error: ${details.error}`), 0, 0);
-			}
+    // 5. Update Tool
+    pi.registerTool({
+        name: "calendar_update",
+        label: "Calendar Update",
+        description: `Modify an event using PATCH logic. Only provide fields that are changing.`,
+        parameters: CalendarUpdateParams,
+        async execute(_id, params, _sig, _onUpdate, _ctx) {
+            try {
+                if (!params.eventId) {
+                    throw new Error("eventId is required for calendar_update.");
+                }
+                if (params.start) params.start = resolveDateTime(params.start);
+                if (params.end) params.end = resolveDateTime(params.end);
 
-			const eventList = details.events;
+                let rruleArray: string[] | undefined;
+                if (params.recurrence) {
+                    const rec = params.recurrence as any;
+                    let rrule = `RRULE:FREQ=${rec.frequency.toUpperCase()}`;
+                    if (rec.interval) rrule += `;INTERVAL=${rec.interval}`;
+                    if (rec.daysOfWeek && Array.isArray(rec.daysOfWeek) && rec.daysOfWeek.length > 0) {
+                        rrule += `;BYDAY=${rec.daysOfWeek.join(',')}`;
+                    }
+                    if (rec.count) rrule += `;COUNT=${rec.count}`;
+                    rruleArray = [rrule];
+                }
 
-			switch (details.action) {
-				case "upcoming":
-				case "list": {
-					if (eventList.length === 0) {
-						return new Text(theme.fg("dim", "No events"), 0, 0);
-					}
-					const label = details.action === "upcoming" ? "upcoming events" : "event(s)";
-					let listText = theme.fg("muted", `${eventList.length} ${label}:`);
-					const display = expanded ? eventList : eventList.slice(0, 5);
-					for (const e of display) {
-						const summary = e.summary || "Untitled";
-						const time = e.start.dateTime || e.start.date || "No time";
-						const timeDisplay = theme.fg("accent", time);
-						const calDisplay = e.calendarName !== 'Primary' ? theme.fg("muted", ` [${e.calendarName}]`) : "";
-						listText += `\n${timeDisplay}${calDisplay} ${theme.fg("text", summary)}`;
-					}
-					if (!expanded && eventList.length > 5) {
-						listText += `\n${theme.fg("dim", `... ${eventList.length - 5} more`)}`;
-					}
-					return new Text(listText, 0, 0);
-				}
+                const res = await calendarApi.updateEvent(params.eventId, {
+                    calendarId: params.calendarId,
+                    summary: params.summary,
+                    start: params.start,
+                    end: params.end,
+                    location: params.location,
+                    description: params.description,
+                    attendees: params.attendees,
+                    recurrenceScope: params.recurrenceScope as any,
+                    recurrence: rruleArray
+                });
 
-				case "create": {
-					const newEvent = eventList[eventList.length - 1];
-					if (!newEvent) return new Text(theme.fg("success", "✓ Created event"), 0, 0);
-					return new Text(
-						theme.fg("success", "✓ Created ") +
-						theme.fg("accent", `event #${newEvent.id}`) +
-						" " +
-						theme.fg("muted", newEvent.summary),
-						0,
-						0,
-					);
-				}
+                return {
+                    content: [{ type: "text", text: `✓ Updated event: ${res.summary} (ID: ${res.id})` }],
+                    details: { action: "update", event: res }
+                };
+            } catch (e: any) {
+                return { 
+                    content: [{ type: "text", text: formatToolError(e, "calendar_update") }],
+                    details: { action: "update_error", error: e.message }
+                };
+            }
+        },
+        renderCall: (args, th) => new Text(th.fg("toolTitle", th.bold("calendar_update ")) + th.fg("muted", args.eventId || "unknown"), 0, 0),
+        renderResult: (res, _, th) => new Text(th.fg("success", "✓ Updated Event"), 0, 0)
+    });
 
-				case "update": {
-					const updated = eventList[0];
-					if (!updated) return new Text(theme.fg("success", "✓ Updated event"), 0, 0);
-					return new Text(
-						theme.fg("success", "✓ Updated ") +
-						theme.fg("accent", `event #${updated.id}`) +
-						" " +
-						theme.fg("muted", updated.summary || ""),
-						0,
-						0,
-					);
-				}
-
-				case "delete": {
-					const text = result.content[0];
-					const msg = text?.type === "text" ? text.text : "Deleted event";
-					return new Text(theme.fg("success", "✓ ") + theme.fg("muted", msg), 0, 0);
-				}
-
-				default: {
-					const text = result.content[0];
-					return new Text(text?.type === "text" ? text.text : "", 0, 0);
-				}
-			}
-		},
-	});
-
-	// Register the /calendar command for users
-	pi.registerCommand("calendar", {
-		description: "Show upcoming calendar events",
-		handler: async (_args, ctx) => {
-			if (!ctx.hasUI) {
-				ctx.ui.notify("/calendar requires interactive mode", "error");
-				return;
-			}
-
-			try {
-				events = await fetchAndSortEvents({ maxResults: 50 });
-			} catch (e: any) {
-				ctx.ui.notify(`Failed to load calendar: ${e.message}`, "error");
-				return;
-			}
-
-			await ctx.ui.custom<void>((_tui, theme, _kb, done) => {
-				return new CalendarListComponent(events, theme, () => done());
-			});
-		},
-	});
+    // 6. Delete Tool
+    pi.registerTool({
+        name: "calendar_delete",
+        label: "Calendar Delete",
+        description: `Delete or cancel an event. ALWAYS confirm with the user before executing.`,
+        parameters: CalendarDeleteParams,
+        async execute(_id, params, _sig, _onUpdate, _ctx) {
+            try {
+                if (!params.eventId) {
+                    throw new Error("eventId is required for calendar_delete.");
+                }
+                await calendarApi.deleteEvent(params.eventId, params.calendarId, params.notifyAttendees, params.recurrenceScope as any);
+                return {
+                    content: [{ type: "text", text: `✓ Deleted event ${params.eventId}` }],
+                    details: { action: "delete" }
+                };
+            } catch (e: any) {
+                return { 
+                    content: [{ type: "text", text: formatToolError(e, "calendar_delete") }],
+                    details: { action: "delete_error", error: e.message }
+                };
+            }
+        },
+        renderCall: (args, th) => new Text(th.fg("toolTitle", th.bold("calendar_delete ")) + th.fg("error", args.eventId || "unknown"), 0, 0),
+        renderResult: (res, _, th) => new Text(th.fg("error", "✓ Deleted Event"), 0, 0)
+    });
 }

@@ -2,7 +2,12 @@
   "name": "pi-calendar-extension",
   "version": "1.0.0",
   "description": "Google Calendar integration for Pi — list, create, delete, and manage events with natural language",
-  "keywords": ["pi-package", "google-calendar", "calendar", "pi-extension"],
+  "keywords": [
+    "pi-package",
+    "google-calendar",
+    "calendar",
+    "pi-extension"
+  ],
   "author": "Tanner Hochberg",
   "license": "MIT",
   "repository": {
@@ -10,15 +15,18 @@
     "url": "https://github.com/<your-username>/pi-calendar-extension"
   },
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
   },
   "scripts": {
     "setup": "npx ts-node scripts/authorize.ts"
   },
   "dependencies": {
-    "googleapis": "^144.0.0",
+    "@sinclair/typebox": "^0.32.15",
+    "chrono-node": "^2.9.0",
     "dotenv": "^16.4.5",
-    "@sinclair/typebox": "^0.32.15"
+    "googleapis": "^144.0.0"
   },
   "peerDependencies": {
     "@mariozechner/pi-ai": "*",

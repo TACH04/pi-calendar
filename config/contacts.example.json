@@ -1,0 +1,9 @@
+{
+  "jake": {
+    "email": "jake@example.com",
+    "relationship": "friend",
+    "notes": "Prefers afternoon meetings",
+    "default_meeting_duration_minutes": 60,
+    "default_location": "campus"
+  }
+}

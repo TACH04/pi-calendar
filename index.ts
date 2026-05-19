@@ -9,7 +9,7 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@mariozechner/pi-cod
 import { matchesKey, Text, truncateToWidth } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { calendarApi, resolveTravelTime } from "./google-calendar-api";
-import { resolveDateTime, formatToolError, findAvailableSlots } from "./harness-utils";
+import { resolveDateTime, formatToolError, findAvailableSlots, searchEvents, ShortIdMapper } from "./harness-utils";
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -18,6 +18,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const CONFIG_DIR = path.join(__dirname, 'config');
+const ID_MAP_PATH = path.join(CONFIG_DIR, 'id-mapping.json');
 
 async function safeReadFile(filename: string, defaultContent: string = '{}'): Promise<any> {
     try {
@@ -69,7 +70,7 @@ const CalendarCreateParams = Type.Object({
 });
 
 const CalendarUpdateParams = Type.Object({
-    eventId: Type.String({ description: "Event ID to update." }),
+    eventId: Type.String({ description: "Event ID to update. Supports short hashes returned by calendar_list." }),
     calendarId: Type.Optional(Type.String({ description: "Required if not primary." })),
     summary: Type.Optional(Type.String()),
     start: Type.Optional(Type.String({ description: "Start time. Accepts ISO8601 OR natural language." })),
@@ -88,15 +89,15 @@ const CalendarUpdateParams = Type.Object({
 });
 
 const CalendarDeleteParams = Type.Object({
-    eventId: Type.String({ description: "Event ID to delete." }),
+    eventId: Type.String({ description: "Event ID to delete. Supports short hashes returned by calendar_list." }),
     calendarId: Type.Optional(Type.String()),
     notifyAttendees: Type.Optional(Type.Boolean({ description: "Send cancellation emails." })),
     recurrenceScope: Type.Optional(Type.Union([Type.Literal("this"), Type.Literal("all")]))
 });
 
 // Secretary Handbook Prompt
-const SECRETARY_HANDBOOK = `SECRETARY PROTOCOL:
-• On session start: call calendar_info, then calendar_list for today + tomorrow. Report: event count, any conflicts, tight travel windows, or protected blocks at risk. Be concise (one paragraph max).
+const SECRETARY_HANDBOOK = `CALENDAR MODE ACTIVE. SPECIALIZED TOOLS UNLOCKED.
+SECRETARY PROTOCOL:
 • Before ANY create: call calendar_availability with findSlots. Never assume a slot is free.
 • Conflict response: "You have a conflict at [time]. I found 3 open slots: [A], [B], [C]. Which works?" — never just fail silently.
 • Missing info: if summary, start, or end are missing, ASK before calling. Do not invent details.
@@ -118,15 +119,27 @@ function formatDateForLLM(dateStr: string | null | undefined): string {
     }
 }
 
+// Tool names for activation control
+const CALENDAR_TOOL_NAMES = [
+    "calendar_info", "calendar_list", "calendar_availability",
+    "calendar_create", "calendar_update", "calendar_delete", "renew_auth"
+];
+
 export default function (pi: ExtensionAPI) {
-    let sessionBootstrapped = false;
+    let calendarModeActive = false;
+    const idMapper = new ShortIdMapper();
+
+    let cachedPrefs: any = null;
+    let cachedContacts: any = null;
+    let cachedLocations: any = null;
+    let cachedMapping: Record<string, string> | null = null;
 
     // Helper to get calendar mapping from API + Preferences
-    async function getCalendarMapping() {
-        const prefs = await safeReadFile('preferences.json');
-        const apiCals = await calendarApi.listCalendars();
+    function buildCalendarMapping(
+        apiCals: any[], 
+        prefs: any
+    ): Record<string, string> {
         const mapping: Record<string, string> = {};
-        
         for (const cal of apiCals) {
             if (cal.id) {
                 // Try to find an alias, fallback to api summary
@@ -144,11 +157,22 @@ export default function (pi: ExtensionAPI) {
         return mapping;
     }
 
+    async function getCalendarMapping() {
+        if (cachedMapping) return cachedMapping;
+        // Fallback: compute fresh if cache miss (e.g., called before session_start)
+        const [prefs, apiCals] = await Promise.all([
+            safeReadFile('preferences.json'),
+            calendarApi.listCalendars()
+        ]);
+        cachedMapping = buildCalendarMapping(apiCals, prefs);
+        return cachedMapping;
+    }
+
     let secretaryContext = "";
 
     async function loadSecretaryContext() {
-        const prefs = await safeReadFile('preferences.json');
-        const contacts = await safeReadFile('contacts.json');
+        const prefs = cachedPrefs || await safeReadFile('preferences.json');
+        const contacts = cachedContacts || await safeReadFile('contacts.json');
         const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
         
         const now = new Date();
@@ -162,27 +186,75 @@ export default function (pi: ExtensionAPI) {
         ].join('\n');
     }
 
+    // Helper to activate calendar tools (sets internal state)
+    function activateCalendarTools() {
+        calendarModeActive = true;
+    }
+
     pi.on("session_start", async (_event, ctx) => {
-        await loadSecretaryContext();
-        sessionBootstrapped = true;
+        // Restore calendar mode from persisted state on session resume
+        const entries = ctx.sessionManager.getEntries();
+        const calEntry = entries
+            .filter((e: any) => e.type === "custom" && e.customType === "calendar-mode")
+            .pop() as any;
+            
+        if (calEntry?.data?.active) {
+            activateCalendarTools();
+        }
+
+        // Load everything in parallel: config files + id mapping + calendar list
+        let apiCals: any[] | null = null;
+        const [prefs, contacts, locations] = await Promise.all([
+            safeReadFile('preferences.json'),
+            safeReadFile('contacts.json'),
+            safeReadFile('locations.json'),
+            idMapper.load(ID_MAP_PATH),
+            calendarApi.listCalendars()
+                .then(cals => { apiCals = cals; })
+                .catch(err => {
+                    console.warn("Failed to fetch calendars during session_start:", err);
+                })
+        ]);
+
+        cachedPrefs = prefs;
+        cachedContacts = contacts;
+        cachedLocations = locations;
+        if (apiCals !== null) {
+            cachedMapping = buildCalendarMapping(apiCals, prefs);
+        }
+    });
+
+    // Stealth Tool Logic: Filter tools out of the LLM provider request payload
+    pi.on("before_provider_request", async (event) => {
+        if (calendarModeActive) return;
+
+        const payload = event.payload as any;
+        if (!payload || !Array.isArray(payload.tools)) return;
+
+        // Remove specialized calendar tools from the manifest sent to the LLM
+        payload.tools = payload.tools.filter((tool: any) => {
+            const name = tool.function?.name || tool.name;
+            return !CALENDAR_TOOL_NAMES.includes(name);
+        });
     });
 
     pi.on("before_agent_start", async () => {
-        if (!secretaryContext) await loadSecretaryContext();
-        return { systemPrompt: secretaryContext };
+        return { systemPrompt: "For any calendar or scheduling requests, you MUST first call the `calendar` tool to enter calendar mode and see the current schedule. You will not have access to specialized scheduling tools until you do so." };
     });
 
-    // 1. Info Tool
-    pi.registerTool({
+    function registerSpecializedTools(pi: ExtensionAPI) {
+
+        // 1. Info Tool
+        pi.registerTool({
         name: "calendar_info",
         label: "Calendar Info",
         description: `Call this FIRST in any calendar session to load your secretary context: calendars, contacts, locations, and scheduling preferences. Required before any scheduling action.\n\n${SECRETARY_HANDBOOK}`,
         parameters: CalendarInfoParams,
         async execute(_id, _params, _sig, _onUpdate, _ctx) {
             try {
-                const prefs = await safeReadFile('preferences.json');
-                const contacts = await safeReadFile('contacts.json');
-                const locations = await safeReadFile('locations.json');
+                const prefs = cachedPrefs || await safeReadFile('preferences.json');
+                const contacts = cachedContacts || await safeReadFile('contacts.json');
+                const locations = cachedLocations || await safeReadFile('locations.json');
                 const mapping = await getCalendarMapping();
 
                 let res = `CALENDARS:\n`;
@@ -197,7 +269,7 @@ export default function (pi: ExtensionAPI) {
                 }
 
                 res += `\nLOCATIONS & PREFS:\n`;
-                res += `Buffer: ${prefs.buffer_minutes || 15}min | No meetings: ${prefs.no_meetings_before || '09:00'} - ${prefs.no_meetings_after || '17:00'}\n`;
+                res += `Buffer: ${prefs.buffer_minutes || 15}min | No meetings: ${prefs.no_meetings_before || '00:00'} - ${prefs.no_meetings_after || '23:59'}\n`;
                 res += `CURRENT TIME: ${new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeStyle: 'long' }).format(new Date())}`;
 
                 return {
@@ -219,12 +291,12 @@ export default function (pi: ExtensionAPI) {
     pi.registerTool({
         name: "calendar_list",
         label: "Calendar List",
-        description: `List or search calendar events. Defaults to the next 7 days across all calendars. Use query for full-text search. ALWAYS use compact date ranges.`,
+        description: `List or search calendar events. Defaults to the next 7 days across all calendars. Use query for fuzzy search across event titles, descriptions, and locations (handles typos, plurals, and partial matches). Do NOT use boolean operators like OR/AND; just provide keywords. ALWAYS use compact date ranges.`,
         parameters: CalendarListParams,
         async execute(_id, params, _sig, _onUpdate, _ctx) {
             try {
-                if (params.start) params.start = resolveDateTime(params.start);
-                if (params.end) params.end = resolveDateTime(params.end);
+                if (params.start) params.start = resolveDateTime(params.start, 'start');
+                if (params.end) params.end = resolveDateTime(params.end, 'end');
                 
                 const max = params.maxResults || 20;
                 let calsToQuery: string[] = [];
@@ -236,42 +308,80 @@ export default function (pi: ExtensionAPI) {
                     calsToQuery = Object.keys(mapping);
                 }
 
+                // Fetch ALL events in the window (no API-level query filtering)
+                // so we can do smarter local fuzzy matching
                 const allEvents: any[] = [];
-                for (const calId of calsToQuery) {
-                    try {
-                        const events = await calendarApi.listEvents(params.start, params.end, calId, max, params.query);
-                        events.forEach(e => allEvents.push({ ...e, _calendarName: mapping[calId] || calId, _calendarId: calId }));
-                    } catch (e) {
-                        console.warn(`Failed fetching ${calId}`);
-                    }
+                const fetchLimit = params.query ? 250 : max; // fetch more when searching
+                const listResults = await Promise.all(
+                    calsToQuery.map(async (calId) => {
+                        try {
+                            return { calId, events: await calendarApi.listEvents(params.start, params.end, calId, fetchLimit) };
+                        } catch (e) {
+                            console.warn(`Failed fetching ${calId}`);
+                            return { calId, events: [] };
+                        }
+                    })
+                );
+                for (const { calId, events } of listResults) {
+                    events.forEach(e => allEvents.push({ ...e, _calendarName: mapping[calId] || calId, _calendarId: calId }));
                 }
 
-                allEvents.sort((a, b) => {
-                    const at = a.start?.dateTime || a.start?.date || "";
-                    const bt = b.start?.dateTime || b.start?.date || "";
-                    return at.localeCompare(bt);
-                });
+                let resultEvents: any[];
+                let searchUsed = false;
 
-                const limited = allEvents.slice(0, max);
-                if (limited.length === 0) {
+                if (params.query) {
+                    // Fuzzy search: score and rank events by relevance
+                    const ranked = searchEvents(params.query, allEvents, { maxResults: 100 });
+                    
+                    // Diversity filter: prevent a single recurring event from flooding the top 20 results
+                    const seenSummaries = new Map<string, number>();
+                    resultEvents = [];
+                    for (const r of ranked) {
+                        const key = `${r.event.summary}-${r.event._calendarId}`;
+                        const count = seenSummaries.get(key) || 0;
+                        if (count < 3) {
+                            resultEvents.push({ ...r.event, _searchScore: r.score });
+                            seenSummaries.set(key, count + 1);
+                        }
+                        if (resultEvents.length >= max) break;
+                    }
+                    searchUsed = true;
+                } else {
+                    // No query: sort chronologically
+                    allEvents.sort((a, b) => {
+                        const at = a.start?.dateTime || a.start?.date || "";
+                        const bt = b.start?.dateTime || b.start?.date || "";
+                        return at.localeCompare(bt);
+                    });
+                    resultEvents = allEvents.slice(0, max);
+                }
+
+                if (resultEvents.length === 0) {
+                    let msg = "No events found.";
+                    if (params.query) msg += ` Searched ${allEvents.length} events for "${params.query}" with fuzzy matching — no relevant matches.`;
                     return { 
-                        content: [{ type: "text", text: "No events found." }],
+                        content: [{ type: "text", text: msg }],
                         details: { action: "list", count: 0, events: [] }
                     };
                 }
 
-                let text = limited.map(e => {
-                    let s = `[${e._calendarName}] ${formatDateForLLM(e.start?.dateTime || e.start?.date)} | ${e.summary || 'Untitled'} | id:${e.id}`;
+                let text = resultEvents.map(e => {
+                    const shortId = idMapper.map(e.id);
+                    let s = `[${e._calendarName}] ${formatDateForLLM(e.start?.dateTime || e.start?.date)} | ${e.summary || 'Untitled'} | id:${shortId}`;
                     if (e.location) s += ` | Loc: ${e.location}`;
+                    if (searchUsed && e._searchScore !== undefined) s += ` | relevance:${Math.round(e._searchScore * 100)}%`;
                     if (params.includeDetails && e.description) s += `\n  Desc: ${e.description}`;
                     return s;
                 }).join("\n");
 
-                if (allEvents.length > max) text += `\n...and ${allEvents.length - max} more. Use query or narrower dates.`;
+                if (!searchUsed && allEvents.length > max) text += `\n...and ${allEvents.length - max} more. Use query or narrower dates.`;
+
+                // Persist any new mappings
+                await idMapper.save(ID_MAP_PATH);
 
                 return {
                     content: [{ type: "text", text: text }],
-                    details: { action: "list", count: limited.length, events: limited }
+                    details: { action: "list", count: resultEvents.length, events: resultEvents }
                 };
             } catch (e: any) {
                 return { 
@@ -299,8 +409,8 @@ export default function (pi: ExtensionAPI) {
                 if (!params.start || !params.end) {
                     throw new Error("Both start and end window must be specified for availability checks.");
                 }
-                params.start = resolveDateTime(params.start);
-                params.end = resolveDateTime(params.end);
+                params.start = resolveDateTime(params.start, 'start');
+                params.end = resolveDateTime(params.end, 'end');
 
                 const mapping = await getCalendarMapping();
                 const ids = params.calendarIds || Object.keys(mapping);
@@ -326,7 +436,7 @@ export default function (pi: ExtensionAPI) {
                 }
 
                 if (params.findSlots) {
-                    const prefs = await safeReadFile('preferences.json');
+                    const prefs = cachedPrefs || await safeReadFile('preferences.json');
                     const slots = findAvailableSlots(
                         params.start,
                         params.end,
@@ -334,8 +444,8 @@ export default function (pi: ExtensionAPI) {
                         params.findSlots.durationMinutes || 60,
                         params.findSlots.count || 3,
                         prefs.buffer_minutes || 15,
-                        prefs.no_meetings_before || '09:00',
-                        prefs.no_meetings_after || '17:00'
+                        prefs.no_meetings_before || '00:00',
+                        prefs.no_meetings_after || '23:59'
                     );
                     if (slots.length > 0) {
                         text += `\nAVAILABLE SLOTS (${params.findSlots.durationMinutes || 60}m):\n`;
@@ -373,8 +483,8 @@ export default function (pi: ExtensionAPI) {
                 if (!params.summary || !params.start || !params.end) {
                     throw new Error("Missing required fields: summary, start, and end are all required for calendar_create.");
                 }
-                params.start = resolveDateTime(params.start);
-                params.end = resolveDateTime(params.end);
+                params.start = resolveDateTime(params.start, 'start');
+                params.end = resolveDateTime(params.end, 'end');
 
                 // Convert simple recurrence object to RRULE array
                 let rruleArray: string[] | undefined;
@@ -397,11 +507,14 @@ export default function (pi: ExtensionAPI) {
                     recurrence: rruleArray
                 });
 
-                let text = `✓ Created event: ${res.summary} (ID: ${res.id})\nWhen: ${formatDateForLLM(res.start?.dateTime)}`;
+                const shortId = idMapper.map(res.id!);
+                let text = `✓ Created event: ${res.summary} (ID: ${shortId})\nWhen: ${formatDateForLLM(res.start?.dateTime)}`;
                 
+                await idMapper.save(ID_MAP_PATH);
+
                 return {
                     content: [{ type: "text", text }],
-                    details: { action: "create", event: res }
+                    details: { action: "create", event: { ...res, id: shortId }, _originalId: res.id }
                 };
             } catch (e: any) {
                 return { 
@@ -425,8 +538,8 @@ export default function (pi: ExtensionAPI) {
                 if (!params.eventId) {
                     throw new Error("eventId is required for calendar_update.");
                 }
-                if (params.start) params.start = resolveDateTime(params.start);
-                if (params.end) params.end = resolveDateTime(params.end);
+                if (params.start) params.start = resolveDateTime(params.start, 'start');
+                if (params.end) params.end = resolveDateTime(params.end, 'end');
 
                 let rruleArray: string[] | undefined;
                 if (params.recurrence) {
@@ -440,7 +553,7 @@ export default function (pi: ExtensionAPI) {
                     rruleArray = [rrule];
                 }
 
-                const res = await calendarApi.updateEvent(params.eventId, {
+                const res = await calendarApi.updateEvent(idMapper.resolve(params.eventId), {
                     calendarId: params.calendarId,
                     summary: params.summary,
                     start: params.start,
@@ -452,9 +565,11 @@ export default function (pi: ExtensionAPI) {
                     recurrence: rruleArray
                 });
 
+                const shortId = idMapper.map(res.id!);
+                await idMapper.save(ID_MAP_PATH);
                 return {
-                    content: [{ type: "text", text: `✓ Updated event: ${res.summary} (ID: ${res.id})` }],
-                    details: { action: "update", event: res }
+                    content: [{ type: "text", text: `✓ Updated event: ${res.summary} (ID: ${shortId})` }],
+                    details: { action: "update", event: { ...res, id: shortId }, _originalId: res.id }
                 };
             } catch (e: any) {
                 return { 
@@ -478,10 +593,10 @@ export default function (pi: ExtensionAPI) {
                 if (!params.eventId) {
                     throw new Error("eventId is required for calendar_delete.");
                 }
-                await calendarApi.deleteEvent(params.eventId, params.calendarId, params.notifyAttendees, params.recurrenceScope as any);
+                await calendarApi.deleteEvent(idMapper.resolve(params.eventId), params.calendarId, params.notifyAttendees, params.recurrenceScope as any);
                 return {
                     content: [{ type: "text", text: `✓ Deleted event ${params.eventId}` }],
-                    details: { action: "delete" }
+                    details: { action: "delete", eventId: params.eventId }
                 };
             } catch (e: any) {
                 return { 
@@ -492,5 +607,129 @@ export default function (pi: ExtensionAPI) {
         },
         renderCall: (args, th) => new Text(th.fg("toolTitle", th.bold("calendar_delete ")) + th.fg("error", args.eventId || "unknown"), 0, 0),
         renderResult: (res, _, th) => new Text(th.fg("error", "✓ Deleted Event"), 0, 0)
+    });
+
+    // 7. Renew Auth Tool
+    pi.registerTool({
+        name: "renew_auth",
+        label: "Renew Calendar Auth",
+        description: `Initiate the OAuth flow to renew calendar authorization. Use this if you get authentication errors. This will open the browser and wait up to 5 minutes for the user to complete the flow.`,
+        parameters: Type.Object({}),
+        async execute(_id, _params, _sig, _onUpdate, _ctx) {
+            try {
+                const res = await calendarApi.renewAuth();
+                await loadSecretaryContext();
+                return {
+                    content: [{ type: "text", text: res }],
+                    details: { action: "renew_auth", status: "success" }
+                };
+            } catch (e: any) {
+                return { 
+                    content: [{ type: "text", text: `Error renewing auth: ${e.message}`}],
+                    details: { action: "renew_auth_error", error: e.message }
+                };
+            }
+        },
+        renderCall: (args, th) => new Text(th.fg("toolTitle", th.bold("renew_auth ")), 0, 0),
+        renderResult: (res, _, th) => {
+            const d = res.details as any;
+            if (d?.action === "renew_auth_error") {
+                return new Text(th.fg("error", "✗ Auth Failed"), 0, 0);
+            }
+            return new Text(th.fg("success", "✓ Auth Renewed"), 0, 0);
+        }
+    });
+    }
+
+    // Register all specialized tools at init (they start hidden from the LLM)
+    registerSpecializedTools(pi);
+
+    // Gateway Tool
+    pi.registerTool({
+        name: "calendar",
+        label: "Calendar Mode",
+        description: `Call this FIRST for any calendar or scheduling request. It unlocks your calendar tools and shows you the current schedule and context.`,
+        parameters: Type.Object({}),
+        async execute(_id, _params, _sig, _onUpdate, _ctx) {
+            try {
+                activateCalendarTools();
+                pi.appendEntry("calendar-mode", { active: true });
+                if (!secretaryContext) await loadSecretaryContext();
+
+                const today = new Date();
+                today.setHours(0, 0, 0, 0);
+                const tomorrow = new Date(today);
+                tomorrow.setDate(tomorrow.getDate() + 2);
+
+                const max = 20;
+                let calsToQuery: string[] = [];
+                const mapping = await getCalendarMapping();
+                calsToQuery = Object.keys(mapping);
+
+                const todayMs = today.getTime();
+                const rangeEndMs = tomorrow.getTime();
+
+                const allEvents: any[] = [];
+                const listResults = await Promise.all(
+                    calsToQuery.map(async (calId) => {
+                        try {
+                            return { calId, events: await calendarApi.listEvents(today.toISOString(), tomorrow.toISOString(), calId, max) };
+                        } catch (e) {
+                            console.warn(`Failed fetching ${calId}`);
+                            return { calId, events: [] };
+                        }
+                    })
+                );
+                for (const { calId, events } of listResults) {
+                    events.forEach(e => allEvents.push({ ...e, _calendarName: mapping[calId] || calId, _calendarId: calId }));
+                }
+
+                allEvents.sort((a, b) => {
+                    const at = a.start?.dateTime || a.start?.date || "";
+                    const bt = b.start?.dateTime || b.start?.date || "";
+                    return at.localeCompare(bt);
+                });
+
+                // Filter events to only include those starting within the window [today, tomorrow + 1)
+                const filteredEvents = allEvents.filter(e => {
+                    const startStr = e.start?.dateTime || e.start?.date;
+                    if (!startStr) return false;
+                    let eventStartMs: number;
+                    if (e.start?.date) {
+                        const [year, month, day] = e.start.date.split('-').map(Number);
+                        eventStartMs = new Date(year, month - 1, day).getTime();
+                    } else {
+                        eventStartMs = new Date(startStr).getTime();
+                    }
+                    return eventStartMs >= todayMs && eventStartMs < rangeEndMs;
+                });
+
+                let eventText = filteredEvents.length === 0 ? "No events today or tomorrow." : filteredEvents.slice(0, max).map(e => {
+                    const shortId = idMapper.map(e.id);
+                    let s = `[${e._calendarName}] ${formatDateForLLM(e.start?.dateTime || e.start?.date)} | ${e.summary || 'Untitled'} | id:${shortId}`;
+                    return s;
+                }).join("\n");
+
+                await idMapper.save(ID_MAP_PATH);
+
+                let res = `*** CALENDAR MODE ACTIVE ***\n\n`;
+                res += `SCHEDULE (Today + Tomorrow):\n${eventText}\n\n`;
+                res += `${secretaryContext}\n\n`;
+                res += `${SECRETARY_HANDBOOK}\n\n`;
+                res += `You now have access to specialized tools: calendar_list, calendar_availability, calendar_create, calendar_update, calendar_delete. Use them to fulfill the user's request.`;
+
+                return {
+                    content: [{ type: "text", text: res }],
+                    details: { action: "calendar_mode" }
+                };
+            } catch (e: any) {
+                return { 
+                    content: [{ type: "text", text: `Error entering calendar mode: ${e.message}`}],
+                    details: { action: "calendar_mode_error", error: e.message }
+                };
+            }
+        },
+        renderCall: (args, th) => new Text(th.fg("toolTitle", th.bold("calendar ")), 0, 0),
+        renderResult: (res, _, th) => new Text(th.fg("success", "✓ Entered Calendar Mode"), 0, 0)
     });
 }

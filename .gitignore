@@ -32,3 +32,5 @@ bun.lock
 !index.html
 transcript.md
 debug/
+
+scratch/*
